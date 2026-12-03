@@ -1,0 +1,36 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "Build MohaaResolutionUtil (MSVC)",
+            "type": "shell",
+            "command": "cmd.exe",
+            "args": [
+                "/d",
+                "/c",
+                "rc.exe /fo MohaaResources.res Resource.rc && rc.exe /fo Elevation.res Elevation.rc && cl.exe /EHsc /std:c++17 /Fe:MohaaResolutionUtil.exe main.cpp MohaaResources.res Elevation.res /link user32.lib gdi32.lib shell32.lib ole32.lib advapi32.lib /MANIFEST:NO"
+            ],
+            "group": {
+                "kind": "build",
+                "isDefault": true
+            },
+            "problemMatcher": ["$msCompile"],
+            "presentation": {
+                "reveal": "always",
+                "panel": "shared"
+            }
+        },
+        {
+            "label": "Build with g++ (MinGW)",
+            "type": "shell",
+            "command": "cmd.exe",
+            "args": [
+                "/d",
+                "/c",
+                "windres Resource.rc -O coff -o MohaaResources.o && windres Elevation.rc -O coff -o Elevation.o && g++ -std=c++17 -o MohaaResolutionUtil.exe main.cpp MohaaResources.o Elevation.o -luser32 -lgdi32 -lshell32 -lole32 -ladvapi32 -mwindows"
+            ],
+            "group": "build",
+            "problemMatcher": ["$gcc"]
+        }
+    ]
+}

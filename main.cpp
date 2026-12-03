@@ -1,7 +1,9 @@
 #include <windows.h>
 #include <string>
 #include <fstream>
+#include <filesystem>
 #include <vector>
+#include <algorithm>
 #include <shlobj.h>
 #include "resource.h"
 
@@ -15,30 +17,131 @@ std::wstring configFileName = L"unnamedsoldier.cfg";
 std::wstring gameDir, virtualStoreDir;
 bool firstRun = true;
 
-// Reads game installation path from registry
-bool ReadRegistry(std::wstring& gameDir) {
-    HKEY hKey;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\2015\\MOHAA", 0, KEY_READ, &hKey) != ERROR_SUCCESS)
+struct ConfigLocation {
+    std::wstring realPath;
+    std::wstring virtualStorePath;
+};
+
+struct ApplyResult {
+    std::vector<std::wstring> virtualStoreWrites;
+    std::vector<std::wstring> failures;
+    size_t writtenCount = 0;
+};
+
+std::wstring NormalizeDirectory(std::wstring path) {
+    while (!path.empty() && (path.front() == L'"' || path.front() == L' ' || path.front() == L'\t'))
+        path.erase(path.begin());
+    while (!path.empty() && (path.back() == L'"' || path.back() == L' ' || path.back() == L'\t'))
+        path.pop_back();
+    std::replace(path.begin(), path.end(), L'/', L'\\');
+    while (!path.empty() && path.back() == L'\\')
+        path.pop_back();
+    if (!path.empty())
+        path += L'\\';
+    return path;
+}
+
+bool IsGameDirectory(const std::wstring& path) {
+    const std::wstring mainPath = path + L"main";
+    const DWORD attributes = GetFileAttributesW(mainPath.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+bool ReadRegistryPath(HKEY root, const wchar_t* keyPath, REGSAM view, std::wstring& path) {
+    HKEY key;
+    if (RegOpenKeyExW(root, keyPath, 0, KEY_READ | view, &key) != ERROR_SUCCESS)
         return false;
 
-    wchar_t buffer[MAX_PATH];
-    DWORD size = sizeof(buffer);
-    if (RegQueryValueExW(hKey, L"basepath", nullptr, nullptr, (LPBYTE)buffer, &size) == ERROR_SUCCESS) {
-        gameDir = buffer;
-        if (!gameDir.empty() && gameDir.back() != L'\\') gameDir += L'\\';
+    const wchar_t* valueNames[] = { L"basepath", L"InstallPath", L"InstallDir", L"Install Dir", L"InstallLocation", L"Path" };
+    bool found = false;
+    for (const wchar_t* valueName : valueNames) {
+        DWORD type = 0;
+        DWORD size = 0;
+        if (RegQueryValueExW(key, valueName, nullptr, &type, nullptr, &size) != ERROR_SUCCESS ||
+            (type != REG_SZ && type != REG_EXPAND_SZ) || size < sizeof(wchar_t))
+            continue;
+
+        std::vector<wchar_t> buffer(size / sizeof(wchar_t) + 1, L'\0');
+        if (RegQueryValueExW(key, valueName, nullptr, &type, reinterpret_cast<LPBYTE>(buffer.data()), &size) != ERROR_SUCCESS)
+            continue;
+
+        std::wstring candidate(buffer.data());
+        if (type == REG_EXPAND_SZ) {
+            std::vector<wchar_t> expanded(32768, L'\0');
+            const DWORD expandedLength = ExpandEnvironmentStringsW(candidate.c_str(), expanded.data(), static_cast<DWORD>(expanded.size()));
+            if (expandedLength == 0 || expandedLength > expanded.size())
+                continue;
+            candidate.assign(expanded.data());
+        }
+
+        candidate = NormalizeDirectory(candidate);
+        if (IsGameDirectory(candidate)) {
+            path = candidate;
+            found = true;
+            break;
+        }
     }
-    RegCloseKey(hKey);
-    return !gameDir.empty();
+
+    RegCloseKey(key);
+    return found;
+}
+
+bool ReadRegistry(std::wstring& path) {
+    const wchar_t* keyPaths[] = {
+        L"Software\\2015\\MOHAA",
+        L"Software\\EA GAMES\\MOHAA",
+        L"Software\\EA GAMES\\Medal of Honor Allied Assault",
+        L"Software\\Electronic Arts\\EA Games\\MOHAA",
+        L"Software\\Electronic Arts\\Medal of Honor Allied Assault",
+        L"Software\\Wow6432Node\\2015\\MOHAA",
+        L"Software\\Wow6432Node\\EA GAMES\\MOHAA",
+        L"Software\\Wow6432Node\\EA GAMES\\Medal of Honor Allied Assault"
+    };
+    const HKEY roots[] = { HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE };
+    const REGSAM views[] = { 0, KEY_WOW64_32KEY, KEY_WOW64_64KEY };
+
+    for (HKEY root : roots) {
+        for (const wchar_t* keyPath : keyPaths) {
+            for (REGSAM view : views) {
+                if (ReadRegistryPath(root, keyPath, view, path))
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool BrowseForGameDirectory(std::wstring& path) {
+    BROWSEINFOW browseInfo = {};
+    browseInfo.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    browseInfo.lpszTitle = L"Select the Medal of Honor: Allied Assault game folder";
+    LPITEMIDLIST item = SHBrowseForFolderW(&browseInfo);
+    if (!item)
+        return false;
+
+    wchar_t selectedPath[MAX_PATH] = {};
+    const bool selected = SHGetPathFromIDListW(item, selectedPath) != FALSE;
+    CoTaskMemFree(item);
+    if (!selected)
+        return false;
+
+    path = NormalizeDirectory(selectedPath);
+    return true;
 }
 
 // Retrieves VirtualStore path for configuration files
-std::wstring GetVirtualStorePath() {
-    wchar_t* appData;
-    SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &appData);
-    std::wstring path = appData;
-    CoTaskMemFree(appData);
-    path += L"\\VirtualStore\\Program Files (x86)\\EA GAMES\\MOHAA\\";
-    return path;
+std::wstring GetVirtualStorePath(const std::wstring& installPath) {
+    if (installPath.size() < 3 || installPath[1] != L':' || installPath[2] != L'\\')
+        return L"";
+
+    wchar_t appData[MAX_PATH] = {};
+    if (SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, appData) != S_OK)
+        return L"";
+
+    std::wstring path(appData);
+    path += L"\\VirtualStore\\";
+    path += installPath.substr(3);
+    return NormalizeDirectory(path);
 }
 
 // Checks if a file exists at the specified path
@@ -46,66 +149,60 @@ bool FileExists(const std::wstring& path) {
     return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
-// Retrieves all configuration file paths (base game and expansions)
-std::vector<std::wstring> GetConfigPaths() {
-    std::vector<std::wstring> paths;
-    // Base game paths
-    std::wstring baseMain = gameDir + L"main\\configs\\" + configFileName;
-    std::wstring vsMain = virtualStoreDir + L"main\\configs\\" + configFileName;
-    if (FileExists(baseMain)) paths.push_back(baseMain);
-    if (FileExists(vsMain)) paths.push_back(vsMain);
-    // Spearhead expansion paths
-    std::wstring baseMainta = gameDir + L"mainta\\configs\\" + configFileName;
-    std::wstring vsMainta = virtualStoreDir + L"mainta\\configs\\" + configFileName;
-    if (FileExists(baseMainta)) paths.push_back(baseMainta);
-    if (FileExists(vsMainta)) paths.push_back(vsMainta);
-    // Breakthrough expansion paths
-    std::wstring baseMaintt = gameDir + L"maintt\\configs\\" + configFileName;
-    std::wstring vsMaintt = virtualStoreDir + L"maintt\\configs\\" + configFileName;
-    if (FileExists(baseMaintt)) paths.push_back(baseMaintt);
-    if (FileExists(vsMaintt)) paths.push_back(vsMaintt);
+bool ConfigExists(const ConfigLocation& location) {
+    return FileExists(location.realPath) ||
+        (!location.virtualStorePath.empty() && FileExists(location.virtualStorePath));
+}
+
+ConfigLocation GetConfigLocation(const std::wstring& gameFolder) {
+    ConfigLocation location;
+    const std::wstring relativePath = gameFolder + L"\\configs\\" + configFileName;
+    location.realPath = gameDir + relativePath;
+    if (!virtualStoreDir.empty())
+        location.virtualStorePath = virtualStoreDir + relativePath;
+    return location;
+}
+
+std::vector<ConfigLocation> GetExpansionConfigPaths() {
+    std::vector<ConfigLocation> paths;
+    const wchar_t* expansionFolders[] = { L"mainta", L"maintt" };
+    for (const wchar_t* folder : expansionFolders) {
+        ConfigLocation location = GetConfigLocation(folder);
+        if (FileExists(location.realPath) ||
+            (!location.virtualStorePath.empty() && FileExists(location.virtualStorePath)))
+            paths.push_back(location);
+    }
     return paths;
 }
 
-// Retrieves configuration paths for expansions only
-std::vector<std::wstring> GetExpansionConfigPaths() {
-    std::vector<std::wstring> paths;
-    // Spearhead expansion paths
-    std::wstring baseMainta = gameDir + L"mainta\\configs\\" + configFileName;
-    std::wstring vsMainta = virtualStoreDir + L"mainta\\configs\\" + configFileName;
-    if (FileExists(baseMainta)) paths.push_back(baseMainta);
-    if (FileExists(vsMainta)) paths.push_back(vsMainta);
-    // Breakthrough expansion paths
-    std::wstring baseMaintt = gameDir + L"maintt\\configs\\" + configFileName;
-    std::wstring vsMaintt = virtualStoreDir + L"maintt\\configs\\" + configFileName;
-    if (FileExists(baseMaintt)) paths.push_back(baseMaintt);
-    if (FileExists(vsMaintt)) paths.push_back(vsMaintt);
-    return paths;
+bool ReadConfig(const std::wstring& path, std::vector<std::string>& lines) {
+    std::ifstream file{ std::filesystem::path(path) };
+    if (!file.is_open())
+        return false;
+
+    std::string line;
+    while (std::getline(file, line))
+        lines.push_back(line);
+    return !file.bad();
 }
 
-// Reads configuration file content into a vector of strings
-std::vector<std::string> ReadConfig(const std::wstring& path) {
-    std::vector<std::string> lines;
-    std::ifstream file(path);
-    if (file.is_open()) {
-        std::string line;
-        while (std::getline(file, line)) {
-            lines.push_back(line);
-        }
-        file.close();
-    }
-    return lines;
+bool WriteConfig(const std::wstring& path, const std::vector<std::string>& lines) {
+    std::ofstream file{ std::filesystem::path(path), std::ios::trunc };
+    if (!file.is_open())
+        return false;
+    for (const auto& line : lines)
+        file << line << "\n";
+    file.close();
+    return !file.fail();
 }
 
-// Writes configuration content to file
-void WriteConfig(const std::wstring& path, const std::vector<std::string>& lines) {
-    std::ofstream file(path, std::ios::trunc);
-    if (file.is_open()) {
-        for (const auto& line : lines) {
-            file << line << "\n";
-        }
-        file.close();
-    }
+bool EnsureParentDirectory(const std::wstring& path) {
+    const size_t separator = path.find_last_of(L"\\/");
+    if (separator == std::wstring::npos)
+        return false;
+    const std::wstring parent = path.substr(0, separator);
+    const int result = SHCreateDirectoryExW(nullptr, parent.c_str(), nullptr);
+    return result == ERROR_SUCCESS || result == ERROR_ALREADY_EXISTS || result == ERROR_FILE_EXISTS;
 }
 
 // Updates or adds a setting in the configuration
@@ -133,39 +230,103 @@ bool IsCommonResolution(int width, int height) {
     return false;
 }
 
-// Applies resolution settings to multiple configuration files
-void ApplyResolutionSettings(HWND hwnd, const std::vector<std::wstring>& paths, int width, int height) {
-    for (const auto& path : paths) {
-        std::vector<std::string> lines = ReadConfig(path);
+template <typename Update>
+ApplyResult ApplySettings(const std::vector<ConfigLocation>& locations, Update update) {
+    ApplyResult result;
+    for (const ConfigLocation& location : locations) {
+        const bool realExists = FileExists(location.realPath);
+        const bool virtualExists = !location.virtualStorePath.empty() && FileExists(location.virtualStorePath);
+        std::vector<std::string> lines;
+        bool readSucceeded = realExists && ReadConfig(location.realPath, lines);
+        if (!readSucceeded && virtualExists) {
+            lines.clear();
+            readSucceeded = ReadConfig(location.virtualStorePath, lines);
+        }
+        if (!readSucceeded) {
+            std::wstring failure = location.realPath + L" (read failed)";
+            if (!location.virtualStorePath.empty())
+                failure += L"; " + location.virtualStorePath + L" (read failed)";
+            result.failures.push_back(failure);
+            continue;
+        }
+
+        update(lines);
+        if ((realExists || EnsureParentDirectory(location.realPath)) && WriteConfig(location.realPath, lines)) {
+            ++result.writtenCount;
+            continue;
+        }
+
+        if (!location.virtualStorePath.empty() &&
+            (virtualExists || EnsureParentDirectory(location.virtualStorePath)) &&
+            WriteConfig(location.virtualStorePath, lines)) {
+            ++result.writtenCount;
+            result.virtualStoreWrites.push_back(location.virtualStorePath);
+            continue;
+        }
+        std::wstring failure = location.realPath + L" (write failed); ";
+        if (location.virtualStorePath.empty())
+            failure += L"VirtualStore path unavailable";
+        else
+            failure += location.virtualStorePath + L" (fallback failed)";
+        result.failures.push_back(failure);
+    }
+    return result;
+}
+
+ApplyResult ApplyResolutionSettings(const std::vector<ConfigLocation>& paths, int width, int height) {
+    return ApplySettings(paths, [width, height](std::vector<std::string>& lines) {
         UpdateSetting(lines, "r_customwidth", std::to_string(width));
         UpdateSetting(lines, "r_customheight", std::to_string(height));
         UpdateSetting(lines, "r_mode", "-1");
         UpdateSetting(lines, "r_forceClampToEdge", "1");
-        WriteConfig(path, lines);
-    }
+    });
 }
 
-// Applies maximum quality settings to multiple configuration files
-void ApplyMaxQualitySettings(const std::vector<std::wstring>& paths) {
-    for (const auto& path : paths) {
-        std::vector<std::string> lines = ReadConfig(path);
+ApplyResult ApplyMaxQualitySettings(const std::vector<ConfigLocation>& paths) {
+    return ApplySettings(paths, [](std::vector<std::string>& lines) {
         UpdateSetting(lines, "r_textureMode", "GL_LINEAR_MIPMAP_LINEAR");
         UpdateSetting(lines, "r_gamma", "1.000000");
         UpdateSetting(lines, "r_intensity", "1.2");
         UpdateSetting(lines, "r_finish", "1");
-        UpdateSetting(lines, "r_ext_compressed_textures", "0");
+        UpdateSetting(lines, "r_ext_compressed_textures", "1");
         UpdateSetting(lines, "r_texturebits", "32");
         UpdateSetting(lines, "r_colorbits", "32");
         UpdateSetting(lines, "r_picmip", "0");
         UpdateSetting(lines, "cg_shadows", "2");
+        // Disable reduced-lighting fast paths and keep spherical entity lights enabled.
+        UpdateSetting(lines, "r_fastdlights", "0");
+        UpdateSetting(lines, "r_fastentlight", "0");
+        UpdateSetting(lines, "r_drawspherelights", "1");
+        UpdateSetting(lines, "cg_marks_add", "1");
+        UpdateSetting(lines, "cg_marks_max", "256");
+        UpdateSetting(lines, "cg_rain", "1");
+        UpdateSetting(lines, "r_drawstaticdecals", "1");
+        UpdateSetting(lines, "ter_error", "4");
+        UpdateSetting(lines, "ter_maxlod", "6");
+        UpdateSetting(lines, "ter_maxtris", "24576");
+        UpdateSetting(lines, "vss_draw", "1");
         UpdateSetting(lines, "vss_maxcount", "10");
         UpdateSetting(lines, "cg_effectdetail", "1.0");
         UpdateSetting(lines, "r_lodviewmodelcap", "1.0");
         UpdateSetting(lines, "r_lodcap", "1.0");
         UpdateSetting(lines, "r_lodscale", "1.1");
         UpdateSetting(lines, "r_subdivisions", "3");
-        WriteConfig(path, lines);
+    });
+}
+
+std::wstring FormatApplyResult(const ApplyResult& result, const wchar_t* successMessage) {
+    std::wstring message = successMessage;
+    if (!result.virtualStoreWrites.empty()) {
+        message += L"\n\nSettings were saved to VirtualStore because the real game folder could not be written to, or the config only existed there:";
+        for (const std::wstring& path : result.virtualStoreWrites)
+            message += L"\n" + path;
     }
+    if (!result.failures.empty()) {
+        message += L"\n\nFailed to read or write:";
+        for (const std::wstring& path : result.failures)
+            message += L"\n" + path;
+    }
+    return message;
 }
 
 // Dialog procedure for expansions dialog
@@ -294,42 +455,38 @@ INT_PTR CALLBACK MainDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             }
 
             // Get base game configuration paths
-            std::vector<std::wstring> basePaths;
-            std::wstring baseMain = gameDir + L"main\\configs\\" + configFileName;
-            std::wstring vsMain = virtualStoreDir + L"main\\configs\\" + configFileName;
-            if (FileExists(baseMain)) basePaths.push_back(baseMain);
-            if (FileExists(vsMain)) basePaths.push_back(vsMain);
+            std::vector<ConfigLocation> basePaths = { GetConfigLocation(L"main") };
 
             // Handle expansion configurations
-            std::vector<std::wstring> expansionPaths = GetExpansionConfigPaths();
-            std::vector<std::wstring> allPaths = basePaths;
+            std::vector<ConfigLocation> expansionPaths = GetExpansionConfigPaths();
+            std::vector<ConfigLocation> allPaths = basePaths;
             if (!expansionPaths.empty()) {
                 if (DialogBoxW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_EXPANSIONS_DIALOG), hwnd, ExpansionsDlgProc) == IDOK) {
                     allPaths.insert(allPaths.end(), expansionPaths.begin(), expansionPaths.end());
                 }
             }
 
-            ApplyResolutionSettings(hwnd, allPaths, width, height);
-            MessageBoxW(hwnd, L"Resolution settings applied successfully.", L"Success", MB_OK | MB_ICONINFORMATION);
+            const ApplyResult result = ApplyResolutionSettings(allPaths, width, height);
+            const std::wstring message = FormatApplyResult(result, L"Resolution settings applied.");
+            MessageBoxW(hwnd, message.c_str(), result.failures.empty() ? L"Success" : L"Warning",
+                MB_OK | (result.failures.empty() ? MB_ICONINFORMATION : MB_ICONWARNING));
         }
         else if (LOWORD(wParam) == IDC_MAX_QUALITY_BUTTON) {
             // Apply maximum quality settings
-            std::vector<std::wstring> basePaths;
-            std::wstring baseMain = gameDir + L"main\\configs\\" + configFileName;
-            std::wstring vsMain = virtualStoreDir + L"main\\configs\\" + configFileName;
-            if (FileExists(baseMain)) basePaths.push_back(baseMain);
-            if (FileExists(vsMain)) basePaths.push_back(vsMain);
+            std::vector<ConfigLocation> basePaths = { GetConfigLocation(L"main") };
 
-            std::vector<std::wstring> expansionPaths = GetExpansionConfigPaths();
-            std::vector<std::wstring> allPaths = basePaths;
+            std::vector<ConfigLocation> expansionPaths = GetExpansionConfigPaths();
+            std::vector<ConfigLocation> allPaths = basePaths;
             if (!expansionPaths.empty()) {
                 if (DialogBoxW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_EXPANSIONS_DIALOG), hwnd, ExpansionsDlgProc) == IDOK) {
                     allPaths.insert(allPaths.end(), expansionPaths.begin(), expansionPaths.end());
                 }
             }
 
-            ApplyMaxQualitySettings(allPaths);
-            MessageBoxW(hwnd, L"Max quality settings applied successfully.", L"Success", MB_OK | MB_ICONINFORMATION);
+            const ApplyResult result = ApplyMaxQualitySettings(allPaths);
+            const std::wstring message = FormatApplyResult(result, L"Max quality settings applied.");
+            MessageBoxW(hwnd, message.c_str(), result.failures.empty() ? L"Success" : L"Warning",
+                MB_OK | (result.failures.empty() ? MB_ICONINFORMATION : MB_ICONWARNING));
         }
         return TRUE;
     case WM_DESTROY:
@@ -369,18 +526,28 @@ int WINAPI WinMain(
         }
     }
 
-    // Read game installation path from registry
-    if (!ReadRegistry(gameDir)) {
-        MessageBoxW(nullptr, L"Could not find MOHAA installation in registry.", L"Error", MB_OK | MB_ICONERROR);
+    if (!ReadRegistry(gameDir) && !BrowseForGameDirectory(gameDir)) {
+        MessageBoxW(nullptr,
+            L"Could not find a valid MOHAA installation in the registry, and no game folder was selected. "
+            L"Select the folder containing the game's main directory.",
+            L"Game folder not found", MB_OK | MB_ICONERROR);
         return 1;
     }
-    virtualStoreDir = GetVirtualStorePath();
+    if (!IsGameDirectory(gameDir)) {
+        const std::wstring message = L"The selected folder does not contain a main directory:\n" + gameDir;
+        MessageBoxW(nullptr, message.c_str(), L"Invalid game folder", MB_OK | MB_ICONERROR);
+        return 1;
+    }
 
-    // Verify base game configuration exists
-    std::wstring baseMain = gameDir + L"main\\configs\\" + configFileName;
-    std::wstring vsMain = virtualStoreDir + L"main\\configs\\" + configFileName;
-    if (!FileExists(baseMain) && !FileExists(vsMain)) {
-        MessageBoxW(nullptr, L"Configuration file not found for base game. Please run the game first.", L"Error", MB_OK | MB_ICONERROR);
+    virtualStoreDir = GetVirtualStorePath(gameDir);
+
+    const ConfigLocation baseConfig = GetConfigLocation(L"main");
+    if (!ConfigExists(baseConfig)) {
+        std::wstring message = L"Base game configuration file not found. Please run the game first.\n\nChecked paths:\n";
+        message += baseConfig.realPath;
+        if (!baseConfig.virtualStorePath.empty())
+            message += L"\n" + baseConfig.virtualStorePath;
+        MessageBoxW(nullptr, message.c_str(), L"Configuration not found", MB_OK | MB_ICONERROR);
         return 1;
     }
 
