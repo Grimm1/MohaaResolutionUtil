@@ -292,6 +292,7 @@ ApplyResult ApplyMaxQualitySettings(const std::vector<ConfigLocation>& paths) {
         UpdateSetting(lines, "r_texturebits", "32");
         UpdateSetting(lines, "r_colorbits", "32");
         UpdateSetting(lines, "r_picmip", "0");
+        UpdateSetting(lines, "r_forceClampToEdge", "1");
         UpdateSetting(lines, "cg_shadows", "2");
         // Disable reduced-lighting fast paths and keep spherical entity lights enabled.
         UpdateSetting(lines, "r_fastdlights", "0");
